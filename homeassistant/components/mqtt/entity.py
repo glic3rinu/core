@@ -30,8 +30,9 @@ from homeassistant.const import (
     CONF_NAME,
     CONF_UNIQUE_ID,
     CONF_VALUE_TEMPLATE,
+    EVENT_HOMEASSISTANT_STARTED,
 )
-from homeassistant.core import Event, HassJobType, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HassJobType, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import (
     DeviceEntry,
@@ -584,8 +585,10 @@ class MqttAvailabilityMixin(Entity):
     def __init__(self, config: ConfigType) -> None:
         """Initialize the availability mixin."""
         self._availability_sub_state: dict[str, EntitySubscription] = {}
-        self._available: dict[str, str | bool] = {}
-        self._available_latest: bool = False
+        self._available: dict[str, bool | None] = {}
+        # None = "not yet heard from broker"; treated as optimistic True during
+        # startup and flipped to False by _async_ha_started if never resolved.
+        self._available_latest: bool | None = None
         self._availability_setup_from_config(config)
 
     async def async_added_to_hass(self) -> None:
@@ -600,6 +603,32 @@ class MqttAvailabilityMixin(Entity):
                 self.async_mqtt_connection_state_changed,
             )
         )
+        # During startup, entities are created before the MQTT client has
+        # connected, so the initial state write would incorrectly record
+        # "unavailable".  Once HA has fully started, re-evaluate availability
+        # so that entities reflect the real broker connection state.
+        if self.hass.state is CoreState.starting:
+            self.async_on_remove(
+                self.hass.bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STARTED,
+                    self._async_ha_started,
+                )
+            )
+
+    @callback
+    def _async_ha_started(self, _event: Event) -> None:
+        """Write state once HA has fully started.
+
+        Any availability topic that never reported during startup is now treated
+        as offline (conservative fallback for genuinely unreachable devices).
+        """
+        self._available = {
+            topic: (False if v is None else v)
+            for topic, v in self._available.items()
+        }
+        if self._available_latest is None:
+            self._available_latest = False
+        self.async_write_ha_state()
 
     def availability_prepare_discovery_update(self, config: DiscoveryInfoType) -> None:
         """Handle updated discovery message."""
@@ -639,8 +668,16 @@ class MqttAvailabilityMixin(Entity):
 
     def _availability_prepare_subscribe_topics(self) -> None:
         """(Re)Subscribe to topics."""
+        # During startup, initialise unseen topics to None (optimistic) rather
+        # than False, so that the first async_write_ha_state() does not record
+        # a spurious "unavailable" in the recorder before the broker has
+        # delivered retained availability messages.
+        default_unseen: bool | None = (
+            None if self.hass.state is CoreState.starting else False
+        )
         self._available = {
-            topic: (self._available.get(topic, False)) for topic in self._avail_topics
+            topic: self._available.get(topic, default_unseen)
+            for topic in self._avail_topics
         }
         topics: dict[str, dict[str, Any]] = {
             f"availability_{topic}": {
@@ -701,15 +738,27 @@ class MqttAvailabilityMixin(Entity):
         """Return if the device is available."""
         mqtt_data = self.hass.data[DATA_MQTT]
         client = mqtt_data.client
-        if not client.connected and not self.hass.is_stopping:
+        # During startup the MQTT client has not yet connected, so we do not
+        # penalise entities with an initial "unavailable" state before the
+        # first connection is established.  Once HA is fully running (or
+        # during a clean shutdown), the connection state is authoritative.
+        if (
+            not client.connected
+            and not self.hass.is_stopping
+            and self.hass.state is CoreState.running
+        ):
             return False
         if not self._avail_topics:
             return True
+        # None means "not yet heard from the broker" and is treated as
+        # optimistic True using `is not False` comparisons.  _async_ha_started
+        # flips any remaining None → False once HA has fully started, so the
+        # optimistic window is bounded by the startup sequence.
         if self._avail_config[CONF_AVAILABILITY_MODE] == AVAILABILITY_ALL:
-            return all(self._available.values())
+            return all(v is not False for v in self._available.values())
         if self._avail_config[CONF_AVAILABILITY_MODE] == AVAILABILITY_ANY:
-            return any(self._available.values())
-        return self._available_latest
+            return any(v is not False for v in self._available.values())
+        return self._available_latest is not False
 
 
 async def cleanup_device_registry(
